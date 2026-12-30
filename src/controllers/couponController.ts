@@ -55,11 +55,12 @@ function redemptionsUsed(coupon: ICoupon, key: string, email: string): number {
  *
  * The discount is a whole-rupee amount off `itemsSubtotal` (the pre-discount
  * cart items total). For the once-per-customer rule, pass `customerKey` (the
- * signed-in User id) and/or `email`.
+ * signed-in User id) and/or `email`. `heldCode` is the coupon already recorded
+ * against the order being re-submitted, so its own use isn't counted against it.
  */
 export async function evaluateCoupon(
   codeRaw: string,
-  ctx: { itemsSubtotal: number; customerKey?: string; email?: string }
+  ctx: { itemsSubtotal: number; customerKey?: string; email?: string; heldCode?: string }
 ): Promise<CouponEval> {
   const code = String(codeRaw || "").trim().toUpperCase();
   if (!code) return { valid: false, reason: "Enter a coupon code." };
@@ -77,7 +78,8 @@ export async function evaluateCoupon(
       reason: `Add more to your bag — this coupon needs a subtotal of at least ₹${coupon.minOrderValue}.`,
     };
 
-  if (coupon.maxRedemptions > 0 && coupon.timesRedeemed >= coupon.maxRedemptions)
+  const held = ctx.heldCode === coupon.code ? 1 : 0;
+  if (coupon.maxRedemptions > 0 && coupon.timesRedeemed - held >= coupon.maxRedemptions)
     return { valid: false, reason: "This coupon has reached its usage limit." };
 
   const limit = perCustomerLimit(coupon);
@@ -88,7 +90,7 @@ export async function evaluateCoupon(
     if (!key && !email) {
       return { valid: false, reason: "Please sign in to use this coupon." };
     }
-    const used = redemptionsUsed(coupon, key, email);
+    const used = redemptionsUsed(coupon, key, email) - held;
     if (used >= limit) {
       return {
         valid: false,
@@ -141,6 +143,21 @@ export async function redeemCoupon(
       { code: normalized, "redemptions.key": { $ne: id } },
       { $inc: { timesRedeemed: 1 }, $push: { redemptions: { key: id, count: 1 } } }
     );
+  }
+}
+
+/** Gives back one use of a coupon, when an unpaid order drops or swaps it. */
+export async function releaseCoupon(
+  code: string,
+  ctx: { customerKey?: string; email?: string }
+): Promise<void> {
+  const { key, email } = customerIdentifiers(ctx);
+  const released = await Coupon.updateOne(
+    { code, timesRedeemed: { $gt: 0 }, redemptions: { $elemMatch: { key: key || email, count: { $gt: 0 } } } },
+    { $inc: { timesRedeemed: -1, "redemptions.$.count": -1 } }
+  );
+  if (released.matchedCount === 0) {
+    await Coupon.updateOne({ code, timesRedeemed: { $gt: 0 } }, { $inc: { timesRedeemed: -1 } });
   }
 }
 

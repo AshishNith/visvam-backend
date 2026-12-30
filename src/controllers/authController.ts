@@ -80,7 +80,8 @@ export const syncUser = async (req: Request, res: Response): Promise<void> => {
     const { name, phone, address, avatar } = authReq.body;
     const firebaseUid = authReq.firebaseUser?.uid || authReq.user?.firebaseUid;
     const email = authReq.firebaseUser?.email || authReq.user?.email;
-    const firebasePhone = authReq.firebaseUser?.phone_number || phone;
+    const verifiedPhone = authReq.firebaseUser?.phone_number;
+    const firebasePhone = verifiedPhone || phone;
     const firebaseName = authReq.firebaseUser?.name || authReq.user?.name;
     const firebaseAvatar = authReq.firebaseUser?.picture || authReq.firebaseUser?.photoURL || avatar;
 
@@ -97,11 +98,13 @@ export const syncUser = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Build lookup query — find user by firebaseUid, email, or phone
+    // Build lookup query — find user by firebaseUid, email, or phone. Only the
+    // number Firebase verified by OTP counts: one typed into the request body
+    // would let anyone open the account that number belongs to.
     const orConditions: any[] = [];
     if (firebaseUid) orConditions.push({ firebaseUid });
     if (email) orConditions.push({ email });
-    if (firebasePhone) orConditions.push({ phone: firebasePhone });
+    if (verifiedPhone) orConditions.push({ phone: verifiedPhone });
 
     let user = orConditions.length > 0
       ? await User.findOne({ $or: orConditions })

@@ -1,14 +1,16 @@
 import { Request, Response } from "express";
 import mongoose from "mongoose";
 import { Order } from "../models/Order.js";
-import { Product } from "../models/Product.js";
+import type { IOrder } from "../models/Order.js";
 import { User } from "../models/User.js";
 import { AuthenticatedRequest } from "../middleware/authMiddleware.js";
 import { ShiprocketService } from "../services/shiprocketService.js";
 import { ensureShiprocketOrder } from "../services/orderFulfillment.js";
+import { priceBag } from "../services/orderPricing.js";
 import { sendOrderConfirmationEmail } from "../services/emailService.js";
 import { getNumericSetting } from "./settingsController.js";
-import { evaluateCoupon, redeemCoupon } from "./couponController.js";
+import { evaluateCoupon, redeemCoupon, releaseCoupon } from "./couponController.js";
+import { checkForEarlierPayment } from "./paymentController.js";
 import { orderWeightKg } from "../utils/shippingWeight.js";
 import { isPickupEligible } from "../config/pickup.js";
 import { assignOrderNumber, isOrderNumber, normalizeChannel } from "../utils/orderId.js";
@@ -70,9 +72,25 @@ async function quoteCodHandlingFee(pincode: string, weightKg: number): Promise<n
   return getNumericSetting("codHandlingFee");
 }
 
-// @desc    Create new order
+/**
+ * An online order the customer hasn't paid for yet. Until it is paid it is still
+ * a checkout in progress: no order number, no confirmation, nothing shipped.
+ */
+const isAwaitingOnlinePayment = (order: IOrder): boolean =>
+  !order.isPaid &&
+  !order.orderNumber &&
+  order.status === "Pending" &&
+  order.paymentMethod.toLowerCase().includes("razorpay");
+
+// @desc    Create new order, or re-submit one still waiting for online payment
 // @route   POST /api/v1/orders
 // @access  Public / Protected
+//
+// Re-submitting with the same idempotencyKey after a cancelled payment updates
+// that order with whatever the customer has now chosen — Cash on Delivery
+// instead, a corrected address, another coupon — and confirms it if no online
+// payment is left to wait for. An order that is already confirmed is returned
+// untouched.
 export const createOrder = async (req: Request, res: Response): Promise<void> => {
   try {
     const authReq = req as AuthenticatedRequest;
@@ -102,101 +120,52 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
 
     // A double-clicked "Place Order" (or a retry after a flaky response) must
     // return the order already created, never a second one billed twice.
-    if (idempotencyKey) {
-      const existing = await Order.findOne({ idempotencyKey });
-      if (existing) {
-        res.status(200).json({
-          success: true,
-          message: "Order already placed",
-          data: existing,
-        });
+    const existing = idempotencyKey ? await Order.findOne({ idempotencyKey }) : null;
+    if (existing) {
+      if (!isAwaitingOnlinePayment(existing)) {
+        res.status(200).json({ success: true, message: "Order already placed", data: existing });
+        return;
+      }
+      if (existing.user && String(existing.user) !== String(authReq.user?._id)) {
+        res.status(403).json({ success: false, message: "Please sign in again to finish this order." });
+        return;
+      }
+      const earlier = await checkForEarlierPayment(existing);
+      if (earlier.paidOrder) {
+        res.status(200).json({ success: true, message: "Payment received", data: earlier.paidOrder });
+        return;
+      }
+      if (earlier.blocked) {
+        res.status(409).json({ success: false, message: earlier.blocked });
         return;
       }
     }
 
-    // Sanitize order items and resolve Mongoose ObjectId for product field safely
-    const sanitizedOrderItems = [];
-    for (const item of orderItems) {
-      // Always resolve the catalogue product: it gives us the ObjectId AND lets
-      // us guarantee a pack size is stored on every line, whatever the client
-      // sent. A reorder from history or an older cart can arrive with no
-      // variant and no serving, and the order must not be left size-less.
-      let dbProd: any = null;
-      if (item.slug) {
-        dbProd = await Product.findOne({ slug: item.slug });
-      }
-      if (!dbProd && item.product && mongoose.Types.ObjectId.isValid(String(item.product))) {
-        dbProd = await Product.findById(String(item.product));
-      }
+    const wantsPickup = String(fulfillmentMethod || "").toLowerCase() === "pickup";
 
-      const productObjId: mongoose.Types.ObjectId | undefined = dbProd?._id
-        ? (dbProd._id as mongoose.Types.ObjectId)
-        : item.product && mongoose.Types.ObjectId.isValid(String(item.product))
-          ? new mongoose.Types.ObjectId(String(item.product))
-          : undefined;
-
-      // Whatever the client provided, kept as-is when present.
-      let variantTitle = typeof item.variantTitle === "string" ? item.variantTitle : undefined;
-      let variantSku = typeof item.variantSku === "string" ? item.variantSku : undefined;
-      let selectedOptions =
-        item.selectedOptions && typeof item.selectedOptions === "object"
-          ? (item.selectedOptions as Record<string, string>)
-          : undefined;
-      let serving = typeof item.serving === "string" ? item.serving : undefined;
-      // Trusted only as a weight hint for the courier quote, never for price.
-      let weightKg = Number(item.weightKg) > 0 ? Number(item.weightKg) : undefined;
-
-      // Backfill the pack size from the catalogue when the client omitted it.
-      if (dbProd) {
-        const optVal = (opts: any, k: string): string | undefined =>
-          opts instanceof Map ? opts.get(k) : opts?.[k];
-        const variants: any[] = Array.isArray(dbProd.variants) ? dbProd.variants : [];
-        let matched: any =
-          (variantSku && variants.find((v) => v.sku && v.sku === variantSku)) ||
-          (selectedOptions &&
-            Object.keys(selectedOptions).length > 0 &&
-            variants.find(
-              (v) =>
-                v.options &&
-                Object.entries(selectedOptions as Record<string, string>).every(
-                  ([k, val]) => optVal(v.options, k) === val
-                )
-            )) ||
-          null;
-        if (!matched && dbProd.hasVariants && variants.length) {
-          matched = variants.find((v) => v.isDefault) || variants[0];
-        }
-        if (matched) {
-          if (!variantTitle && typeof matched.title === "string") variantTitle = matched.title;
-          if (!variantSku && typeof matched.sku === "string") variantSku = matched.sku;
-          if (!selectedOptions && matched.options) {
-            selectedOptions =
-              matched.options instanceof Map
-                ? Object.fromEntries(matched.options)
-                : { ...matched.options };
-          }
-          if (weightKg == null && Number(matched.weightKg) > 0) weightKg = Number(matched.weightKg);
-        }
-        if (!serving && typeof dbProd.serving === "string") serving = dbProd.serving;
-        if (weightKg == null && Number(dbProd.weightKg) > 0) weightKg = Number(dbProd.weightKg);
-      }
-
-      sanitizedOrderItems.push({
-        product: productObjId,
-        slug: item.slug || item.product || "product",
-        name: item.name || dbProd?.name || "Viśvam Item",
-        qty: Math.max(1, Number(item.qty) || 1),
-        price: Number(item.price) || 0,
-        image: typeof item.image === "string" ? item.image : (Array.isArray(item.images) ? item.images[0] : "") || "",
-        variantTitle,
-        variantSku,
-        selectedOptions,
-        serving,
-        weightKg,
-      });
+    // Only the ways to pay the shop really offers. Anything else would skip both
+    // the online payment and the cash collection.
+    const requestedMethod = String(paymentMethod || "cash").toLowerCase();
+    const isPrepaid = requestedMethod.includes("razorpay");
+    if (!isPrepaid && !requestedMethod.includes("cash") && !(wantsPickup && requestedMethod.includes("pickup"))) {
+      res.status(400).json({ success: false, message: "Please choose how you would like to pay." });
+      return;
     }
+    // "Cash on Delivery" only applies to shipped orders. A pickup order paid at
+    // the counter is a separate method ("Pay on Pickup") with no surcharge.
+    const isCod = !isPrepaid && !wantsPickup;
 
-    const itemsPrice = sanitizedOrderItems.reduce((acc: number, item: any) => acc + item.price * item.qty, 0);
+    const bag = await priceBag(orderItems);
+    if (!bag.ok) {
+      res.status(409).json({
+        success: false,
+        code: bag.code,
+        message: bag.message,
+        priceChanges: bag.priceChanges,
+      });
+      return;
+    }
+    const itemsPrice = bag.lines.reduce((sum, line) => sum + line.price * line.qty, 0);
 
     // Coupon — the checkout only previews it; this is the authoritative check.
     // Re-evaluate against the real items total and reject if it stopped being
@@ -214,6 +183,7 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
         itemsSubtotal: itemsPrice,
         customerKey,
         email: customerEmail,
+        heldCode: existing?.couponCode,
       });
       if (!evald.valid) {
         res.status(400).json({
@@ -230,7 +200,6 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
     const discountedItems = Math.max(0, itemsPrice - discountAmount);
     const taxPrice = 0;
 
-    const wantsPickup = String(fulfillmentMethod || "").toLowerCase() === "pickup";
     const deliveryPincode = String(
       shippingAddress?.pincode || shippingAddress?.postalCode || ""
     ).replace(/\D/g, "");
@@ -247,12 +216,7 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    // "Cash on Delivery" only applies to shipped orders. A pickup order paid at
-    // the counter is a separate method ("Pay on Pickup") with no surcharge.
-    const isCod =
-      !wantsPickup && String(paymentMethod || "").toLowerCase().includes("cash");
-
-    const orderWeight = orderWeightKg(sanitizedOrderItems);
+    const orderWeight = orderWeightKg(bag.lines);
 
     const shippingPrice = wantsPickup
       ? 0
@@ -273,10 +237,10 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
 
     const totalPrice = Number((discountedItems + taxPrice + shippingPrice + codFee).toFixed(2));
 
-    const order = await Order.create({
+    const details = {
       user: authReq.user?._id,
       guestEmail: authReq.user?.email || guestEmail || shippingAddress?.email || "",
-      orderItems: sanitizedOrderItems,
+      orderItems: bag.lines,
       pickupLane: pickupLane || "riverside",
       pickupSlot: pickupSlot || "ASAP",
       fulfillmentMethod: wantsPickup ? "pickup" : "ship",
@@ -293,26 +257,54 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
         email: shippingAddress?.email || authReq.user?.email || guestEmail || "",
         country: shippingAddress?.country || "India",
       },
-      paymentMethod: paymentMethod || "Cash on Delivery",
+      paymentMethod: isPrepaid ? "Razorpay" : wantsPickup ? "Pay on Pickup" : "Cash on Delivery",
       itemsPrice,
-      couponCode: couponCode || undefined,
+      couponCode,
       discountAmount,
       taxPrice,
       shippingPrice,
       codFee,
       totalPrice,
-      status: "Pending",
       channel,
-      idempotencyKey,
-    });
+    };
+
+    // The update only matches while the order is still waiting for payment, so
+    // of two clicks at once — or a payment landing at the same moment — exactly
+    // one goes on to confirm it and the other gets the finished order back.
+    const order = existing
+      ? await Order.findOneAndUpdate(
+          {
+            _id: existing._id,
+            isPaid: false,
+            status: "Pending",
+            orderNumber: null,
+            paymentMethod: existing.paymentMethod,
+          },
+          { $set: details },
+          { new: true, runValidators: true }
+        )
+      : await Order.create({ ...details, status: "Pending", idempotencyKey });
+    if (!order) {
+      res.status(200).json({
+        success: true,
+        message: "Order already placed",
+        data: await Order.findById(existing?._id),
+      });
+      return;
+    }
 
     // Record the redemption now that the order exists. Awaited so the
     // customer's *next* order sees it, but its failure must never fail an
     // order that has already been placed — hence the swallowed catch.
-    if (couponCode) {
-      await redeemCoupon(couponCode, { customerKey, email: customerEmail }).catch((err) =>
-        console.error(`Coupon redemption update failed for ${couponCode}:`, err)
-      );
+    const heldCoupon = existing?.couponCode || "";
+    if (heldCoupon !== couponCode) {
+      const customer = { customerKey, email: customerEmail };
+      try {
+        if (heldCoupon) await releaseCoupon(heldCoupon, customer);
+        if (couponCode) await redeemCoupon(couponCode, customer);
+      } catch (err) {
+        console.error(`Coupon redemption update failed for ${String(order._id)}:`, err);
+      }
     }
 
     // Auto-update user profile phone and saved address in MongoDB.
@@ -335,18 +327,12 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
       }
     }
 
-    // Confirmation email — fire-and-forget. Sent now for any order that won't
-    // have a later payment step: COD, or a pickup order paid at the counter. A
-    // prepaid (Razorpay) order is still unpaid here, so its confirmation is
-    // sent from paymentController once payment verifies.
-    const isPrepaidPending = String(paymentMethod || "").toLowerCase().includes("razorpay");
-
     // Mint the master order number now for anything that is already confirmed —
     // COD and pay-on-pickup have no later payment step. A prepaid order stays
     // unnumbered until Razorpay captures the payment (paymentController), so an
     // abandoned checkout never burns a number. Must happen before the Shiprocket
     // push below, which quotes this number as its order reference.
-    if (!isPrepaidPending) {
+    if (!isPrepaid) {
       try {
         await assignOrderNumber(order, channel);
       } catch (err) {
@@ -354,9 +340,13 @@ export const createOrder = async (req: Request, res: Response): Promise<void> =>
       }
     }
 
+    // Confirmation email — fire-and-forget. Sent now for any order that won't
+    // have a later payment step: COD, or a pickup order paid at the counter. A
+    // prepaid (Razorpay) order is still unpaid here, so its confirmation is
+    // sent from paymentController once payment verifies.
     if (wantsPickup) {
       // Pickup orders never touch Shiprocket — the customer collects in person.
-      if (!isPrepaidPending) {
+      if (!isPrepaid) {
         sendOrderConfirmationEmail(order).catch((err) =>
           console.error(`Order confirmation email failed for ${String(order._id)}:`, err)
         );
@@ -393,25 +383,10 @@ export const getMyOrders = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    const userId = authReq.user._id;
-    const userEmail = authReq.user.email ? authReq.user.email.toLowerCase().trim() : "";
-    const userPhone = authReq.user.phone ? authReq.user.phone.replace(/[^0-9]/g, "") : "";
-
-    // Comprehensive query matching user ID, guestEmail, shipping address email, or phone number
-    const orConditions: any[] = [{ user: userId }];
-
-    if (userEmail) {
-      const emailRegex = new RegExp(`^${userEmail.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, "i");
-      orConditions.push({ guestEmail: emailRegex });
-      orConditions.push({ "shippingAddress.email": emailRegex });
-    }
-
-    if (userPhone && userPhone.length >= 7) {
-      const lastDigits = userPhone.slice(-10);
-      orConditions.push({ "shippingAddress.phone": new RegExp(lastDigits) });
-    }
-
-    const orders = await Order.find({ $or: orConditions }).sort({ createdAt: -1 }).lean();
+    // By account only. A phone number or email on the profile is typed in by the
+    // customer and never checked, so matching on those would show one customer
+    // another's name, address and orders.
+    const orders = await Order.find({ user: authReq.user._id }).sort({ createdAt: -1 }).lean();
 
     res.status(200).json({
       success: true,
@@ -437,13 +412,12 @@ export const getOrderById = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    // Verify ownership or admin privileges
-    if (
-      authReq.user &&
-      order.user &&
-      order.user._id.toString() !== authReq.user._id.toString() &&
-      authReq.user.role !== "admin"
-    ) {
+    // Verify ownership or admin privileges. A valid login with no account behind
+    // it, or an order tied to no account, is not a match for anyone but an admin.
+    const isOwner = Boolean(
+      authReq.user && order.user && String(order.user._id) === String(authReq.user._id)
+    );
+    if (!isOwner && authReq.user?.role !== "admin") {
       res.status(403).json({ success: false, message: "Not authorized to view this order" });
       return;
     }

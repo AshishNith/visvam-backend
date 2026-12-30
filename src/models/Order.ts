@@ -38,6 +38,8 @@ export interface IShiprocketDetails {
 
 export interface IPaymentResult {
   razorpayOrderId?: string;
+  /** Amount, in paise, that `razorpayOrderId` was created for. */
+  razorpayAmount?: number;
   razorpayPaymentId?: string;
   razorpaySignature?: string;
 }
@@ -87,7 +89,7 @@ export interface IOrder extends Document {
   paymentMethod: string;
   paymentResult?: IPaymentResult;
   itemsPrice: number;
-  /** Coupon code applied at checkout, uppercased. Absent when none was used. */
+  /** Coupon code applied at checkout, uppercased. Empty or absent when none was used. */
   couponCode?: string;
   /** Whole-rupee amount taken off the items subtotal by the coupon. 0 if none. */
   discountAmount: number;
@@ -179,6 +181,7 @@ const OrderSchema = new Schema<IOrder>(
     },
     paymentResult: {
       razorpayOrderId: { type: String, index: true },
+      razorpayAmount: Number,
       razorpayPaymentId: String,
       razorpaySignature: String,
     },

@@ -19,27 +19,51 @@ import { assignOrderNumber, normalizeChannel } from "../utils/orderId.js";
  * first call, and the order number and Shiprocket push are idempotent — which
  * also lets a replay finish an order whose earlier numbering or push failed.
  *
- * Returns true if this call is the one that marked the order paid.
+ * The order is claimed in a single write that only matches while it is still
+ * unpaid AND costs no more than what was paid. An unpaid order can be changed at
+ * checkout (see createOrder), so a payment made for an earlier, cheaper version
+ * must not settle the current one.
+ *
+ * Returns the stored order and whether it is now paid.
  */
 async function recordCapturedPayment(
-  order: IOrder,
-  payment: { razorpayOrderId: string; razorpayPaymentId: string; razorpaySignature?: string }
-): Promise<boolean> {
-  const wasUnpaid = !order.isPaid;
-  if (wasUnpaid) {
-    order.isPaid = true;
-    order.paidAt = new Date();
-    order.status = "Processing";
-    order.paymentMethod = "Razorpay";
-    order.paymentResult = {
-      ...order.paymentResult,
-      // The Razorpay order that was actually paid — after a retry this can be
-      // an earlier one than the last one created for this order.
-      razorpayOrderId: payment.razorpayOrderId,
-      razorpayPaymentId: payment.razorpayPaymentId,
-      ...(payment.razorpaySignature ? { razorpaySignature: payment.razorpaySignature } : {}),
-    };
-    await order.save();
+  { _id }: IOrder,
+  payment: {
+    razorpayOrderId: string;
+    razorpayPaymentId: string;
+    razorpaySignature?: string;
+    /** Amount paid, in paise. */
+    amount: number;
+  }
+): Promise<{ order: IOrder; settled: boolean }> {
+  const claimed = await Order.findOneAndUpdate(
+    { _id, isPaid: false, totalPrice: { $lt: payment.amount / 100 + 0.01 } },
+    {
+      $set: {
+        isPaid: true,
+        paidAt: new Date(),
+        status: "Processing",
+        paymentMethod: "Razorpay",
+        // The Razorpay order that was actually paid — after a retry this can be
+        // an earlier one than the last one created for this order.
+        "paymentResult.razorpayOrderId": payment.razorpayOrderId,
+        "paymentResult.razorpayAmount": payment.amount,
+        "paymentResult.razorpayPaymentId": payment.razorpayPaymentId,
+        ...(payment.razorpaySignature
+          ? { "paymentResult.razorpaySignature": payment.razorpaySignature }
+          : {}),
+      },
+    },
+    { new: true }
+  );
+  const order = claimed ?? (await Order.findById(_id));
+  if (!order) throw new Error(`Order ${String(_id)} no longer exists`);
+
+  if (!order.isPaid) {
+    console.error(
+      `Payment ${payment.razorpayPaymentId} (₹${payment.amount / 100}) is less than order ${String(_id)} (₹${order.totalPrice}) — not marked paid.`
+    );
+    return { order, settled: false };
   }
 
   // Payment captured — this is the moment a prepaid order earns its master
@@ -51,7 +75,7 @@ async function recordCapturedPayment(
 
   // Confirmation email goes out on first payment only — never on a replay.
   // Fire-and-forget.
-  if (wasUnpaid) {
+  if (claimed) {
     sendOrderConfirmationEmail(order).catch((err) =>
       console.error(`Order confirmation email failed for ${String(order._id)}:`, err)
     );
@@ -63,20 +87,25 @@ async function recordCapturedPayment(
     await ensureShiprocketOrder(order);
   }
 
-  return wasUnpaid;
+  return { order, settled: true };
 }
 
 /**
  * The Viśvam order id a Razorpay order was created for. Every Razorpay order is
  * created with `receipt` (and `notes.visvamOrderId`) set to our Mongo `_id`, so
  * this ties a payment back to its order even when `paymentResult.razorpayOrderId`
- * has since moved on to a newer attempt.
+ * has since moved on to a newer attempt. Also returns the amount, in paise, that
+ * Razorpay order was for.
  */
-async function visvamOrderIdFor(razorpayOrderId: string): Promise<string | null> {
+async function lookUpRazorpayOrder(
+  razorpayOrderId: string
+): Promise<{ visvamOrderId: string; amount: number } | null> {
   try {
     const rpOrder: any = await getRazorpayInstance().orders.fetch(razorpayOrderId);
     const id = String(rpOrder?.notes?.visvamOrderId || rpOrder?.receipt || "");
-    return mongoose.Types.ObjectId.isValid(id) ? id : null;
+    return mongoose.Types.ObjectId.isValid(id)
+      ? { visvamOrderId: id, amount: Number(rpOrder.amount) || 0 }
+      : null;
   } catch (err) {
     console.error(`Could not fetch Razorpay order ${razorpayOrderId}:`, err);
     return null;
@@ -87,8 +116,8 @@ async function visvamOrderIdFor(razorpayOrderId: string): Promise<string | null>
 async function findOrderForRazorpayOrder(razorpayOrderId: string): Promise<IOrder | null> {
   const direct = await Order.findOne({ "paymentResult.razorpayOrderId": razorpayOrderId });
   if (direct) return direct;
-  const visvamOrderId = await visvamOrderIdFor(razorpayOrderId);
-  return visvamOrderId ? Order.findById(visvamOrderId) : null;
+  const rpOrder = await lookUpRazorpayOrder(razorpayOrderId);
+  return rpOrder ? Order.findById(rpOrder.visvamOrderId) : null;
 }
 
 /**
@@ -98,6 +127,7 @@ async function findOrderForRazorpayOrder(razorpayOrderId: string): Promise<IOrde
  * caller can say why the order is still unpaid.
  */
 async function findRazorpayPaymentFor(order: IOrder): Promise<{
+  /** `amount` is in paise. */
   captured?: { razorpayOrderId: string; razorpayPaymentId: string; amount: number };
   authorizedPaymentId?: string;
 }> {
@@ -117,7 +147,7 @@ async function findRazorpayPaymentFor(order: IOrder): Promise<{
           captured: {
             razorpayOrderId: rpOrderId,
             razorpayPaymentId: payment.id,
-            amount: Number(payment.amount) / 100,
+            amount: Number(payment.amount),
           },
         };
       }
@@ -125,6 +155,37 @@ async function findRazorpayPaymentFor(order: IOrder): Promise<{
     }
   }
   return { authorizedPaymentId };
+}
+
+const PAYMENT_IN_PROGRESS =
+  "A payment for this order is already being processed. Please don't pay again — contact us if it isn't confirmed shortly.";
+
+/**
+ * Whether an unpaid online order may still be changed at checkout — switched to
+ * Cash on Delivery, say. Not if the customer has in fact paid: a UPI request can
+ * be approved after the popup was closed, and changing the order then would
+ * charge them twice.
+ *
+ * Returns the order when it turns out to be paid already (now recorded), or the
+ * reason it can't be changed right now. An empty result means go ahead.
+ */
+export async function checkForEarlierPayment(
+  order: IOrder
+): Promise<{ paidOrder?: IOrder; blocked?: string }> {
+  // No Razorpay order was ever opened, so nothing can have been paid.
+  if (!order.paymentResult?.razorpayOrderId || !isRazorpayConfigured()) return {};
+
+  try {
+    const { captured, authorizedPaymentId } = await findRazorpayPaymentFor(order);
+    if (captured) {
+      const { order: current, settled } = await recordCapturedPayment(order, captured);
+      return settled ? { paidOrder: current } : { blocked: PAYMENT_IN_PROGRESS };
+    }
+    return authorizedPaymentId ? { blocked: PAYMENT_IN_PROGRESS } : {};
+  } catch (err) {
+    console.error(`Could not check Razorpay for order ${String(order._id)}:`, err);
+    return { blocked: "We couldn't check your earlier payment just now. Please try again in a minute." };
+  }
 }
 
 // @desc    Create a Razorpay order for an existing Viśvam order
@@ -177,23 +238,19 @@ export const createRazorpayOrder = async (req: Request, res: Response): Promise<
           // The earlier attempt was paid and we never heard about it. Record it
           // now rather than charging the customer a second time.
           const { captured } = await findRazorpayPaymentFor(order);
-          if (captured) {
-            await recordCapturedPayment(order, captured);
+          const recorded = captured && (await recordCapturedPayment(order, captured));
+          if (recorded?.settled) {
             res.status(400).json({
               success: false,
               alreadyPaid: true,
-              orderNumber: order.orderNumber,
+              orderNumber: recorded.order.orderNumber,
               message: "This order has already been paid for",
             });
             return;
           }
           // Paid, but the payment isn't visible yet. Never open a second
           // checkout on an order Razorpay already considers paid.
-          res.status(409).json({
-            success: false,
-            message:
-              "A payment for this order is already being processed. Please don't pay again — contact us if it isn't confirmed shortly.",
-          });
+          res.status(409).json({ success: false, message: PAYMENT_IN_PROGRESS });
           return;
         } else if (Number(existing?.amount) === amountInPaise) {
           res.status(200).json({
@@ -219,8 +276,17 @@ export const createRazorpayOrder = async (req: Request, res: Response): Promise<
       notes: { visvamOrderId: String(order._id) },
     });
 
-    order.paymentResult = { ...(order.paymentResult || {}), razorpayOrderId: razorpayOrder.id };
-    await order.save();
+    // Written together, so the stored id always says what it was created for
+    // even if the order is changed at checkout while this request is running.
+    await Order.updateOne(
+      { _id: order._id, isPaid: false },
+      {
+        $set: {
+          "paymentResult.razorpayOrderId": razorpayOrder.id,
+          "paymentResult.razorpayAmount": amountInPaise,
+        },
+      }
+    );
 
     res.status(200).json({
       success: true,
@@ -276,21 +342,36 @@ export const verifyRazorpayPayment = async (req: Request, res: Response): Promis
     // Normally the payment is for the Razorpay order stored on this order. If
     // it isn't (the payment landed on an earlier attempt's Razorpay order),
     // accept it only when Razorpay confirms that order was created for this one.
-    if (
-      order.paymentResult?.razorpayOrderId !== razorpay_order_id &&
-      (await visvamOrderIdFor(razorpay_order_id)) !== String(order._id)
-    ) {
-      res.status(400).json({ success: false, message: "Payment does not match this order" });
-      return;
+    let amount =
+      order.paymentResult?.razorpayOrderId === razorpay_order_id
+        ? order.paymentResult?.razorpayAmount
+        : undefined;
+    if (amount === undefined) {
+      const rpOrder = await lookUpRazorpayOrder(razorpay_order_id);
+      if (rpOrder?.visvamOrderId !== String(order._id)) {
+        res.status(400).json({ success: false, message: "Payment does not match this order" });
+        return;
+      }
+      amount = rpOrder.amount;
     }
 
-    await recordCapturedPayment(order, {
+    const recorded = await recordCapturedPayment(order, {
       razorpayOrderId: razorpay_order_id,
       razorpayPaymentId: razorpay_payment_id,
       razorpaySignature: razorpay_signature,
+      amount,
     });
 
-    res.status(200).json({ success: true, message: "Payment verified successfully", data: order });
+    if (!recorded.settled) {
+      res.status(409).json({
+        success: false,
+        message:
+          "We received a payment, but this order has changed since then. Please contact us and we'll sort it out.",
+      });
+      return;
+    }
+
+    res.status(200).json({ success: true, message: "Payment verified successfully", data: recorded.order });
   } catch (error: any) {
     console.error("Razorpay payment verification error:", error);
     res.status(500).json({ success: false, message: error.message || "Failed to verify payment" });
@@ -351,6 +432,7 @@ export const razorpayWebhook = async (req: Request, res: Response): Promise<void
         await recordCapturedPayment(order, {
           razorpayOrderId: paymentEntity.order_id,
           razorpayPaymentId: paymentEntity.id,
+          amount: Number(paymentEntity.amount),
         });
       } else {
         console.error(`Razorpay webhook: no Viśvam order for ${paymentEntity.order_id} (${paymentEntity.id})`);
@@ -391,11 +473,12 @@ export const reconcileRazorpayPayment = async (req: Request, res: Response): Pro
     if (order.isPaid && order.paymentResult?.razorpayPaymentId) {
       // Already recorded — still re-run the idempotent steps, which fills in
       // an order number that failed to mint the first time.
-      await recordCapturedPayment(order, {
+      const recorded = await recordCapturedPayment(order, {
         razorpayOrderId: order.paymentResult.razorpayOrderId || "",
         razorpayPaymentId: order.paymentResult.razorpayPaymentId,
+        amount: 0,
       });
-      res.status(200).json({ success: true, paid: true, message: "Payment was already recorded.", data: order });
+      res.status(200).json({ success: true, paid: true, message: "Payment was already recorded.", data: recorded.order });
       return;
     }
 
@@ -413,22 +496,22 @@ export const reconcileRazorpayPayment = async (req: Request, res: Response): Pro
       return;
     }
 
-    if (captured.amount + 0.01 < order.totalPrice) {
+    const recorded = await recordCapturedPayment(order, captured);
+    if (!recorded.settled) {
       res.status(200).json({
         success: true,
         paid: false,
-        message: `Razorpay captured ₹${captured.amount} (${captured.razorpayPaymentId}) but the order total is ₹${order.totalPrice}. Not marked paid — check it in the Razorpay dashboard.`,
-        data: order,
+        message: `Razorpay captured ₹${captured.amount / 100} (${captured.razorpayPaymentId}) but the order total is ₹${recorded.order.totalPrice}. Not marked paid — check it in the Razorpay dashboard.`,
+        data: recorded.order,
       });
       return;
     }
 
-    await recordCapturedPayment(order, captured);
     res.status(200).json({
       success: true,
       paid: true,
       message: `Payment ${captured.razorpayPaymentId} found and recorded.`,
-      data: order,
+      data: recorded.order,
     });
   } catch (error: any) {
     console.error("Razorpay reconcile error:", error);
